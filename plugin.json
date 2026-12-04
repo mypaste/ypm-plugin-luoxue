@@ -1,7 +1,7 @@
 {
   "id": "mypaste.luoxue",
   "name": "洛雪音源",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "QQ 音乐曲库加洛雪音乐（LX Music）音源：搜索、封面与歌词来自 QQ 音乐公开接口，播放地址交给你填写的洛雪音源解析。",
   "author": "MyPaste",
   "repository": "https://github.com/mypaste/ypm-plugin-luoxue",
@@ -48,11 +48,26 @@
       "label": "音质",
       "type": "select",
       "options": [
-        { "value": "", "label": "跟随播放器（默认 320k）" },
-        { "value": "128k", "label": "标准 128k" },
-        { "value": "320k", "label": "高 320k" },
-        { "value": "flac", "label": "无损 FLAC" },
-        { "value": "flac24bit", "label": "Hi-Res" }
+        {
+          "value": "",
+          "label": "跟随播放器（默认 320k）"
+        },
+        {
+          "value": "128k",
+          "label": "标准 128k"
+        },
+        {
+          "value": "320k",
+          "label": "高 320k"
+        },
+        {
+          "value": "flac",
+          "label": "无损 FLAC"
+        },
+        {
+          "value": "flac24bit",
+          "label": "Hi-Res"
+        }
       ]
     }
   ]

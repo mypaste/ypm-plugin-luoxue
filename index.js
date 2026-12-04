@@ -8,7 +8,7 @@
 
 import { loadLx } from './lx.js';
 
-const SEARCH_API = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp';
+const SEARCH_API = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
 const LYRIC_API = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
 const VKEY_API = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
 const COVER_API = 'https://y.gtimg.cn/music/photo_new/T002R300x300M000';
@@ -20,14 +20,34 @@ const PAGE_SIZE = 30;
 const LX_SOURCE = 'tx';
 const QUALITIES = ['128k', '320k', 'flac', 'flac24bit'];
 
+// QQ 音乐关掉了网页版搜索接口（client_search_cp 一律 500），网关上的桌面包
+// 搜索方法也只剩 2001；匿名请求还能用的只有移动端方法。它只接受 POST 的 JSON
+// 包，查询串形式一律回 2001；每次搜索还要带一个新的 searchid，重复使用同一个
+// 会被当成重放。
+function searchBody(keyword, page) {
+  return {
+    comm: { ct: 19, cv: 1859, uin: '0' },
+    req: {
+      module: 'music.search.SearchCgiService',
+      method: 'DoSearchForQQMusicMobile',
+      param: {
+        query: keyword,
+        num_per_page: PAGE_SIZE,
+        page_num: page,
+        search_type: 0,
+        searchid: String(Date.now()) + String(Math.floor(Math.random() * 1000000)),
+      },
+    },
+  };
+}
+
 export async function search({ query, kind, offset }) {
   if (kind && kind !== 'tracks') return { tracks: [], more: false };
   const keyword = String(query || '').trim();
   if (!keyword) return { tracks: [], more: false };
   const page = Math.max(1, Math.floor((Number(offset) || 0) / PAGE_SIZE) + 1);
-  const url = `${SEARCH_API}?w=${encodeURIComponent(keyword)}&format=json&n=${PAGE_SIZE}&p=${page}`;
-  const data = await getJSON(url);
-  const songs = (data && data.data && data.data.song && data.data.song.list) || [];
+  const answer = await postJSON(SEARCH_API, searchBody(keyword, page));
+  const songs = (answer && answer.req && answer.req.data && answer.req.data.body && answer.req.data.body.item_song) || [];
   return { tracks: songs.map(toTrack), more: songs.length >= PAGE_SIZE };
 }
 
@@ -95,14 +115,15 @@ export async function testConnection({ settings }) {
 
 function toTrack(song) {
   const singers = Array.isArray(song.singer) ? song.singer : [];
-  const albummid = String(song.albummid || '');
+  const album = song.album || {};
+  const albummid = String(album.mid || song.albummid || '');
   return {
-    id: `tx:${song.songmid}`,
-    name: String(song.songname || ''),
+    id: `tx:${song.mid || song.songmid}`,
+    name: String(song.name || song.songname || ''),
     artists: singers.map((singer) => ({ id: String(singer.mid || singer.id || ''), name: String(singer.name || '') })),
     album: {
       id: albummid,
-      name: String(song.albumname || ''),
+      name: String(album.name || song.albumname || ''),
       imageUrl: albummid ? `${COVER_API}${albummid}.jpg` : '',
     },
     duration: (Number(song.interval) || 0) * 1000,
@@ -151,6 +172,21 @@ function setting(key) {
     return typeof value === 'string' ? value.trim() : '';
   } catch (error) {
     return '';
+  }
+}
+
+async function postJSON(url, payload) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Referer: REFERER, 'User-Agent': UA },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(`接口返回 ${response.status}`);
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error('接口没有返回 JSON');
   }
 }
 
