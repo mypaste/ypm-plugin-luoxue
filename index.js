@@ -1,12 +1,15 @@
 // 洛雪音源 · YesPlayMusic 音乐来源插件
 //
 // 曲库是 QQ 音乐：搜索、封面与歌词走 QQ 音乐自己的公开接口，不需要登录。
-// 播放地址先交给用户在设置里填写的洛雪音乐（LX Music）自定义音源解析；
+// 播放地址先交给用户在设置里填写的洛雪音乐（LX Music）音源解析：
+// sourceUrl 可以填一个在线音源索引地址（txt / Markdown / JSON / HTML 里的 .js
+// 直链，例如 lx-music-source 的 README），插件拉取后解析成有序音源列表；也可以
+// 直接填一个或多个 .js 直链。播放时按列表顺序尝试，失败或超时自动换下一个。
 // 没有音源、或音源答不上时，再试 QQ 音乐给出的免费地址。
 //
 // 插件协议见 https://github.com/qier222/YesPlayMusic/blob/main/docs/plugins.zh-CN.md
 
-import { loadLx } from './lx.js';
+import { runLx } from './lx.js';
 
 const SEARCH_API = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
 const LYRIC_API = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
@@ -19,6 +22,31 @@ const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (
 const PAGE_SIZE = 30;
 const LX_SOURCE = 'tx';
 const QUALITIES = ['128k', '320k', 'flac', 'flac24bit'];
+const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
+// stream() 在宿主里最多跑 60 秒；给多音源切换留出总预算，单个音源也不让它无限等。
+const STREAM_BUDGET_MS = 42000;
+const SOURCE_ATTEMPT_MS = 30000;
+const SCRIPT_LOAD_MS = 15000;
+// 音源脚本缓存：避免每首歌都重新下载 600 KB 脚本，也让脚本下载慢时还能用旧副本。
+const SCRIPT_CACHE_PREFIX = 'lx-script:';
+const SCRIPT_REFRESH_AFTER_MS = 24 * 60 * 60 * 1000;
+// 缓存脚本解析失败时，只有缓存超过这个时长才值得重新下载（否则多半是这首歌解析不了）。
+const SCRIPT_RETRY_REFRESH_AFTER_MS = 2 * 60 * 60 * 1000;
+// 音源返回地址后先做一次 Range 探测，CDN 已挂或拒绝访问就换下一个音源。
+const PROBE_TIMEOUT_MS = 4000;
+const PROBE_MIN_BUDGET_MS = 1200;
+// 在线音源索引（txt / Markdown / JSON / HTML 里的 .js 直链）缓存与限制。
+const INDEX_CACHE_PREFIX = 'lx-index:';
+const INDEX_REFRESH_AFTER_MS = 6 * 60 * 60 * 1000;
+const INDEX_LOAD_MS = 10000;
+const MAX_INDEX_BYTES = 512 * 1024;
+const MAX_LISTED_SOURCES = 20;
+const MAX_URLS_PER_SOURCE = 3;
+const GITHUB_RAW_MIRROR = 'https://gh-proxy.org/';
+// 记录每个音源最近一次解析成功/失败，下次优先试上次成功的音源，最近失败的排到最后。
+const HEALTH_KEY = 'lx-health';
+const HEALTH_COOLDOWN_MS = 30 * 60 * 1000;
+const MAX_HEALTH_ENTRIES = 60;
 
 // QQ 音乐关掉了网页版搜索接口（client_search_cp 一律 500），网关上的桌面包
 // 搜索方法也只剩 2001；匿名请求还能用的只有移动端方法。它只接受 POST 的 JSON
@@ -62,55 +90,105 @@ export async function lyrics({ id }) {
 export async function stream({ id, quality }) {
   const songmid = songID(id);
   const wanted = pickQuality(quality);
-  const sourceUrl = setting('sourceUrl');
   const reasons = [];
-
-  if (sourceUrl) {
-    try {
-      const lx = await loadLx(sourceUrl);
-      try {
-        const musicInfo = {
-          songmid,
-          id: songmid,
-          source: LX_SOURCE,
-          name: '',
-          singer: '',
-          albumName: '',
-          interval: 0,
-          _types: { '128k': '128k', '320k': '320k', flac: 'flac', flac24bit: 'flac24bit' },
-        };
-        const url = secure(await lx.resolve(LX_SOURCE, musicInfo, wanted));
-        return { url, type: typeOf(url, wanted), quality: wanted };
-      } finally {
-        lx.close();
-      }
-    } catch (error) {
-      reasons.push(error.message);
+  const expanded = await expandSources(setting('sourceUrl'), Date.now() + INDEX_LOAD_MS + 2000);
+  for (const error of expanded.errors) reasons.push(error);
+  let active = numberEntries(expanded.entries);
+  if (!expanded.entries.length && !expanded.errors.length) reasons.push('还没有填写洛雪音源地址');
+  if (active.length > 1) {
+    const ordered = orderByHealth(active);
+    if (ordered.map((entry) => entry.number).join() !== active.map((entry) => entry.number).join()) {
+      console.log(`[luoxue] 按历史结果调整尝试顺序：${ordered.map((entry) => `#${entry.number} ${entry.name}`).join(' → ')}`);
     }
-  } else {
-    reasons.push('还没有填写洛雪音源地址');
+    active = ordered;
+  }
+  const deadline = Date.now() + STREAM_BUDGET_MS;
+
+  const scripts = new Map();
+  function scriptFor(entry) {
+    if (!scripts.has(entry)) {
+      const promise = loadScriptFrom(entry.urls);
+      promise.catch(() => {});
+      scripts.set(entry, promise);
+    }
+    return scripts.get(entry);
+  }
+  if (active.length) scriptFor(active[0]);
+
+  for (let index = 0; index < active.length; index++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 1500) {
+      reasons.push('音源切换超时');
+      console.log(`[luoxue] 跳过剩余 ${active.length - index} 个音源：总时长超限`);
+      break;
+    }
+    if (index + 1 < active.length) scriptFor(active[index + 1]);
+    const budget = Math.min(SOURCE_ATTEMPT_MS, remaining);
+    const entry = active[index];
+    try {
+      const musicInfo = {
+        songmid,
+        id: songmid,
+        source: LX_SOURCE,
+        name: '',
+        singer: '',
+        albumName: '',
+        interval: 0,
+        _types: { '128k': '128k', '320k': '320k', flac: 'flac', flac24bit: 'flac24bit' },
+      };
+      const url = await attemptSource(entry, scriptFor(entry), musicInfo, wanted, budget);
+      recordHealth(entry, true);
+      console.log(`[luoxue] 音源 #${entry.number} ${entry.name}（${hostOf(entry.urls[0])}）解析成功`);
+      return { url, type: typeOf(url, wanted), quality: wanted };
+    } catch (error) {
+      const text = shortError(error);
+      recordHealth(entry, false);
+      console.log(`[luoxue] 音源 #${entry.number} ${entry.name}（${hostOf(entry.urls[0])}）失败：${text}`);
+      reasons.push(`#${entry.number} ${entry.name}：${text}`);
+    }
   }
 
   try {
-    const url = secure(await freeURL(songmid));
+    const url = secure(await withTimeout(freeURL(songmid), Math.max(3000, Math.min(10000, deadline - Date.now())), 'QQ 音乐接口超时'));
     if (url) return { url, type: 'm4a' };
     reasons.push('QQ 音乐没有给出免费地址');
   } catch (error) {
-    reasons.push(error.message);
+    reasons.push(shortError(error));
   }
-  throw new Error(`拿不到播放地址：${reasons.join('；') || '换一首试试'}`);
+  const detail = reasons.length > 4 ? `共 ${reasons.length} 条失败：${reasons.slice(-3).join('；')}` : reasons.join('；');
+  throw new Error(`拿不到播放地址：${detail || '换一首试试'}`);
 }
 
 export async function testConnection({ settings }) {
-  const sourceUrl = String((settings && settings.sourceUrl) || setting('sourceUrl')).trim();
-  if (!sourceUrl) return '没有填写洛雪音源地址：只播放 QQ 音乐的免费地址。';
-  const lx = await loadLx(sourceUrl);
-  try {
-    const sources = await lx.sources();
-    return sources.length ? `音源已载入，支持 ${sources.join(' / ')}` : '音源已载入';
-  } finally {
-    lx.close();
+  const raw = settings && settings.sourceUrl !== undefined ? settings.sourceUrl : setting('sourceUrl');
+  const expanded = await expandSources(raw, Date.now() + INDEX_LOAD_MS + 8000);
+  const all = numberEntries(expanded.entries);
+  if (!all.length) {
+    if (expanded.errors.length) return `加载音源地址失败：${expanded.errors.join('；')}`;
+    return '没有填写洛雪音源地址：只播放 QQ 音乐的免费地址。';
   }
+  const first = all[0];
+  let lx = null;
+  let status;
+  try {
+    const loaded = await withTimeout(loadScriptFrom(first.urls, 8000), 8500, '音源脚本下载超时');
+    lx = runLx(loaded.text);
+    const sources = await withTimeout(lx.sources(), 3500, '音源初始化超时');
+    status = `${first.number}. ${first.name} 测试通过${sources.length ? `（支持 ${sources.join('/')}）` : ''}`;
+  } catch (error) {
+    status = `${first.number}. ${first.name} 测试失败：${shortError(error)}`;
+  } finally {
+    if (lx) {
+      try {
+        lx.close();
+      } catch (error) {
+        // ignore
+      }
+    }
+  }
+  const lines = [`共 ${all.length} 个音源：${all.map((entry) => `${entry.number}. ${entry.name}`).join('，')}`, status];
+  for (const error of expanded.errors) lines.push(error);
+  return lines.join('\n');
 }
 
 function toTrack(song) {
@@ -173,6 +251,637 @@ function setting(key) {
   } catch (error) {
     return '';
   }
+}
+
+// 把 sourceUrl 拆成若干条“音源规格”：.js 结尾的是脚本直链，其余当作在线索引。
+function parseSourceSpecs(text) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(text || '').split(/[\s,;，；]+/)) {
+    const url = part.trim().replace(/[),.;]+$/, '');
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ kind: isScriptUrl(url) ? 'script' : 'index', url });
+  }
+  return out;
+}
+
+function isScriptUrl(url) {
+  const text = String(url || '').split(/[?#]/)[0];
+  return /\.js$/i.test(text);
+}
+
+function nameFromUrl(url) {
+  try {
+    const parts = new URL(url).pathname.split('/').filter(Boolean);
+    let base = (parts.pop() || '').replace(/\.js$/i, '');
+    if (!base || /^(latest|index|main|dist|source|sources|bundle|all)$/i.test(base)) base = parts.pop() || base;
+    return base || hostOf(url);
+  } catch (error) {
+    return hostOf(url);
+  }
+}
+
+function hostOf(url) {
+  const match = /^https?:\/\/([^/?#]+)/i.exec(String(url || ''));
+  return match ? match[1] : String(url || '');
+}
+
+// 同一个音源经常同时有 GitHub Raw、github.com、jsDelivr 和 gh-proxy 镜像链接，
+// 归一化后只算一个音源，镜像链接留作下载失败时的备用地址。
+function canonicalKey(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || '').trim());
+  } catch (error) {
+    return String(raw || '').toLowerCase();
+  }
+  let host = url.hostname.toLowerCase();
+  let path = url.pathname;
+  const rest = path.replace(/^\/+/, '');
+  const embedded = /^(?:https?:\/\/)?((?:raw\.githubusercontent\.com|github\.com|gist\.githubusercontent\.com|gist\.github\.com|cdn\.jsdelivr\.net|fastly\.jsdelivr\.net)\/.+)$/i.exec(rest);
+  if (embedded && !/(^|\.)(githubusercontent\.com|github\.com|jsdelivr\.net)$/i.test(host)) {
+    const inner = embedded[1];
+    const cut = inner.indexOf('/');
+    host = inner.slice(0, cut).toLowerCase();
+    path = inner.slice(cut);
+  }
+  if (host === 'github.com') {
+    const raw = /^\/([^/]+)\/([^/]+)\/(?:blob|raw)\/(.+)$/i.exec(path);
+    if (raw) {
+      host = 'raw.githubusercontent.com';
+      path = `/${raw[1]}/${raw[2]}/${raw[3]}`;
+    }
+  }
+  if (host === 'cdn.jsdelivr.net' || host === 'fastly.jsdelivr.net') {
+    const gh = /^\/gh\/([^/@]+)\/([^/@]+)@([^/]+)\/(.+)$/i.exec(path);
+    if (gh) {
+      host = 'raw.githubusercontent.com';
+      path = `/${gh[1]}/${gh[2]}/${gh[3]}/${gh[4]}`;
+    }
+  }
+  return (host + path).toLowerCase();
+}
+
+// 把配置里的直链和在线索引展开成去重后的有序音源列表。
+async function expandSources(rawText, deadline) {
+  const specs = parseSourceSpecs(rawText);
+  const entries = [];
+  const errors = [];
+  let fromIndex = false;
+  for (const spec of specs) {
+    if (spec.kind === 'script') {
+      mergeEntry(entries, { name: nameFromUrl(spec.url), urls: [spec.url] });
+      continue;
+    }
+    const remaining = Math.max(2000, deadline - Date.now());
+    try {
+      const list = await loadIndex(spec.url, Math.min(INDEX_LOAD_MS, remaining));
+      fromIndex = true;
+      console.log(`[luoxue] 在线索引 ${spec.url} 解析出 ${list.length} 个音源`);
+      for (const item of list) mergeEntry(entries, item);
+    } catch (error) {
+      const text = shortError(error);
+      errors.push(`索引 ${hostOf(spec.url)} 加载失败：${text}`);
+      console.log(`[luoxue] 在线索引 ${spec.url} 加载失败：${text}`);
+    }
+  }
+  return { entries: entries.slice(0, MAX_LISTED_SOURCES), errors, fromIndex };
+}
+
+function mergeEntry(entries, item) {
+  if (!item || !Array.isArray(item.urls) || !item.urls.length) return;
+  const primary = item.urls[0];
+  const key = canonicalKey(primary);
+  let existing = null;
+  for (const entry of entries) {
+    const entryKey = canonicalKey(entry.urls[0]);
+    if (entryKey === key) {
+      existing = entry;
+      break;
+    }
+  }
+  if (existing) {
+    for (const url of item.urls) {
+      if (existing.urls.indexOf(url) < 0 && existing.urls.length < MAX_URLS_PER_SOURCE) existing.urls.push(url);
+    }
+    if (!existing.name && item.name) existing.name = cleanLabel(item.name);
+    return;
+  }
+  if (entries.length >= MAX_LISTED_SOURCES) return;
+  const urls = [];
+  for (const url of item.urls) {
+    if (urls.indexOf(url) < 0 && urls.length < MAX_URLS_PER_SOURCE) urls.push(url);
+  }
+  entries.push({ name: cleanLabel(item.name) || nameFromUrl(primary), urls });
+}
+
+function numberEntries(entries) {
+  return entries.map((entry, index) => ({ name: entry.name, urls: entry.urls, number: index + 1 }));
+}
+
+function readHealth() {
+  try {
+    const value = host.storage.get(HEALTH_KEY);
+    return value && typeof value === 'object' ? value : {};
+  } catch (error) {
+    return {};
+  }
+}
+
+function writeHealth(map) {
+  try {
+    const keys = Object.keys(map);
+    if (keys.length > MAX_HEALTH_ENTRIES) {
+      keys.sort((a, b) => healthTime(map[a]) - healthTime(map[b]));
+      for (let index = 0; index < keys.length - MAX_HEALTH_ENTRIES; index++) delete map[keys[index]];
+    }
+    host.storage.set(HEALTH_KEY, map);
+  } catch (error) {
+    // storage 不可用或已满时不影响播放
+  }
+}
+
+function healthTime(item) {
+  if (!item || typeof item !== 'object') return 0;
+  return Math.max(Number(item.okAt) || 0, Number(item.failAt) || 0);
+}
+
+function recordHealth(entry, ok) {
+  const key = canonicalKey(entry.urls[0]);
+  const map = readHealth();
+  const item = map[key] && typeof map[key] === 'object' ? map[key] : {};
+  const now = Date.now();
+  if (ok) {
+    item.okAt = now;
+    item.fails = 0;
+  } else {
+    item.failAt = now;
+    item.fails = (Number(item.fails) || 0) + 1;
+  }
+  map[key] = item;
+  writeHealth(map);
+}
+
+function healthNote(health, entry) {
+  const item = health[canonicalKey(entry.urls[0])];
+  if (!item || typeof item !== 'object') return '';
+  const okAt = Number(item.okAt) || 0;
+  const failAt = Number(item.failAt) || 0;
+  if (okAt && okAt >= failAt) return '（上次成功）';
+  if (failAt) return '（上次失败）';
+  return '';
+}
+
+// 尝试顺序：上次成功的 → 没试过的 → 最近失败的 → 失败已过冷却的；组内保持列表原顺序。
+function orderByHealth(entries) {
+  if (entries.length < 2) return entries;
+  const health = readHealth();
+  const now = Date.now();
+  const groups = [[], [], [], []];
+  for (const entry of entries) {
+    const item = health[canonicalKey(entry.urls[0])];
+    let group = 1;
+    if (item && typeof item === 'object') {
+      const okAt = Number(item.okAt) || 0;
+      const failAt = Number(item.failAt) || 0;
+      if (okAt && okAt >= failAt) group = 0;
+      else if (failAt && now - failAt < HEALTH_COOLDOWN_MS) group = 2;
+      else group = 3;
+    }
+    groups[group].push(entry);
+  }
+  return groups[0].concat(groups[1], groups[2], groups[3]);
+}
+
+async function loadIndex(url, ms) {
+  const cached = readCachedIndex(url);
+  if (cached && Date.now() - cached.at <= INDEX_REFRESH_AFTER_MS) return cached.entries;
+  try {
+    const text = await fetchIndexText(url, ms);
+    const entries = parseIndex(text, url);
+    if (!entries.length) throw new Error('索引里没有找到 .js 音源链接');
+    writeCachedIndex(url, entries);
+    return entries;
+  } catch (error) {
+    if (cached) {
+      console.log(`[luoxue] 在线索引刷新失败，改用缓存：${shortError(error)}`);
+      return cached.entries;
+    }
+    throw error;
+  }
+}
+
+async function fetchIndexText(url, ms) {
+  return fetchWithCandidates(url, Math.max(1500, ms), readIndex, '索引下载超时');
+}
+
+async function readIndex(url) {
+  const response = await fetch(url, {
+    headers: { Accept: 'text/plain, text/markdown, application/json, text/html, */*', 'User-Agent': UA },
+  });
+  if (!response.ok) throw new Error(`索引返回 ${response.status}`);
+  const text = await response.text();
+  if (!text.trim()) throw new Error('索引内容是空的');
+  if (text.length > MAX_INDEX_BYTES) throw new Error('索引超过 512 KiB，拒绝加载');
+  return text;
+}
+
+// 国内加速镜像（形如 https://gh-proxy.org/https://raw.githubusercontent.com/... 或
+// https://gh-proxy.org/raw.githubusercontent.com/...）。用户填镜像链接时，把它拆出
+// 真正的直链，直链和 gh-proxy 互为备用候选：哪个能通就用哪个。
+const PROXY_HOSTS = /^(gh-proxy\.org|ghfast\.top|gh\.llkk\.cc|github\.moeyy\.xyz|ghproxy\.cn|gh\.api\.99988866\.xyz|ghp\.ci|ghproxy\.net)$/i;
+const EMBEDDABLE_HOSTS = 'raw\\.githubusercontent\\.com|github\\.com|gist\\.githubusercontent\\.com|gist\\.github\\.com|cdn\\.jsdelivr\\.net|fastly\\.jsdelivr\\.net';
+
+function embeddedTarget(url) {
+  try {
+    const parsed = new URL(url);
+    if (!PROXY_HOSTS.test(parsed.hostname)) return '';
+    const rest = (parsed.pathname + parsed.search).replace(/^\/+/, '');
+    if (/^https?:\/\//i.test(rest)) return rest;
+    if (new RegExp('^(?:' + EMBEDDABLE_HOSTS + ')/', 'i').test(rest)) return 'https://' + rest;
+    return '';
+  } catch (error) {
+    return '';
+  }
+}
+
+function ghProxyOf(url) {
+  try {
+    const parsed = new URL(url);
+    if (/(^|\.)raw\.githubusercontent\.com$/i.test(parsed.hostname)) {
+      return GITHUB_RAW_MIRROR + String(url).replace(/^https?:\/\//i, '');
+    }
+  } catch (error) {
+    // ignore
+  }
+  return '';
+}
+
+// GitHub Raw 在部分网络下会直接断开，失败时顺带试一下 gh-proxy 镜像；反过来，
+// 填的是 gh-proxy 这类加速链接时，镜像挂了也能退回直链。
+function fetchCandidates(url) {
+  const out = [];
+  function push(item) {
+    if (item && out.indexOf(item) < 0) out.push(item);
+  }
+  push(url);
+  const direct = embeddedTarget(url);
+  if (direct) {
+    push(direct);
+    push(ghProxyOf(direct));
+  } else {
+    push(ghProxyOf(url));
+  }
+  return out;
+}
+
+// 直连和镜像各有独立限时：直连卡住时不能把预算全耗光，镜像还要有机会试。
+async function fetchWithCandidates(url, ms, read, timeoutText) {
+  const candidates = fetchCandidates(url);
+  const deadline = Date.now() + Math.max(1000, ms);
+  let lastError = null;
+  for (let index = 0; index < candidates.length; index++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 800) break;
+    const hasFallback = index + 1 < candidates.length;
+    const budget = hasFallback ? Math.min(remaining, Math.max(1500, Math.min(6000, Math.floor(remaining * 0.6)))) : remaining;
+    try {
+      return await withTimeout(read(candidates[index]), budget, timeoutText);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error(timeoutText);
+}
+
+function parseIndex(text, indexUrl) {
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  const trimmed = source.trim();
+  if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
+    const parsed = parseIndexJSON(trimmed);
+    if (parsed && parsed.length) return parsed;
+  }
+  const entries = [];
+  const byKey = new Map();
+  let section = '';
+
+  function add(name, rawUrl) {
+    const url = normalizeHttpUrl(rawUrl, indexUrl);
+    if (!url || !isScriptUrl(url)) return;
+    const key = canonicalKey(url);
+    let entry = byKey.get(key);
+    if (!entry) {
+      if (entries.length >= MAX_LISTED_SOURCES) return;
+      entry = { name: cleanLabel(name) || nameFromUrl(url), urls: [] };
+      byKey.set(key, entry);
+      entries.push(entry);
+    } else if (!entry.name && name) {
+      entry.name = cleanLabel(name);
+    }
+    if (entry.urls.indexOf(url) < 0 && entry.urls.length < MAX_URLS_PER_SOURCE) entry.urls.push(url);
+  }
+
+  for (const line of source.split(/\r?\n/)) {
+    const heading = headingOf(line);
+    if (heading !== null) {
+      if (heading) section = heading;
+      continue;
+    }
+    for (const link of scriptLinksInLine(line)) add(section, link);
+  }
+  return entries.filter((entry) => entry.urls.length);
+}
+
+function parseIndexJSON(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+  let list = data;
+  if (data && !Array.isArray(data) && typeof data === 'object') {
+    for (const key of ['sources', 'list', 'items', 'data', 'musicSources']) {
+      if (Array.isArray(data[key])) {
+        list = data[key];
+        break;
+      }
+    }
+  }
+  if (!Array.isArray(list)) return null;
+  const entries = [];
+  const byKey = new Map();
+  for (const item of list) {
+    let name = '';
+    let raw = '';
+    if (typeof item === 'string') {
+      raw = item;
+    } else if (item && typeof item === 'object') {
+      name = cleanLabel(item.name || item.title || item.label || '');
+      raw = String(item.url || item.link || item.script || item.src || (Array.isArray(item.urls) ? item.urls[0] : '') || '');
+    }
+    const url = normalizeHttpUrl(raw, '');
+    if (!url || !isScriptUrl(url)) continue;
+    const key = canonicalKey(url);
+    let entry = byKey.get(key);
+    if (!entry) {
+      if (entries.length >= MAX_LISTED_SOURCES) continue;
+      entry = { name: name || nameFromUrl(url), urls: [] };
+      byKey.set(key, entry);
+      entries.push(entry);
+    } else if (!entry.name && name) {
+      entry.name = name;
+    }
+    if (entry.urls.indexOf(url) < 0 && entry.urls.length < MAX_URLS_PER_SOURCE) entry.urls.push(url);
+  }
+  return entries;
+}
+
+function headingOf(line) {
+  const md = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+  if (md) return cleanLabel(md[2]);
+  const html = /^\s*<h([1-6])[^>]*>([\s\S]*?)<\/h\1>\s*$/i.exec(line);
+  if (html) return cleanLabel(html[2]);
+  return null;
+}
+
+function scriptLinksInLine(line) {
+  const out = [];
+  const absolute = /https?:\/\/[^\s<>"'`()\[\]{}，。；、]+?\.js(?:\?[^\s<>"'`()\[\]{}，。；、]*)?/gi;
+  let match;
+  while ((match = absolute.exec(line))) out.push(match[0]);
+  const relative = /(?:\]\(|href\s*=\s*["'])([^"'()\s]+?\.js(?:\?[^"'()\s]*)?)/gi;
+  while ((match = relative.exec(line))) {
+    if (!/^https?:\/\//i.test(match[1])) out.push(match[1]);
+  }
+  return out;
+}
+
+function normalizeHttpUrl(raw, base) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  try {
+    const url = base ? new URL(text, base) : new URL(text);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    return url.href;
+  } catch (error) {
+    return /^https?:\/\//i.test(text) ? text : '';
+  }
+}
+
+function cleanLabel(text) {
+  return String(text || '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/[`*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+function readCachedIndex(url) {
+  try {
+    const entry = host.storage.get(INDEX_CACHE_PREFIX + url);
+    if (!entry || !Array.isArray(entry.entries) || !entry.entries.length) return null;
+    const entries = [];
+    for (const item of entry.entries) {
+      if (!item || !Array.isArray(item.urls) || !item.urls.length) continue;
+      entries.push({ name: String(item.name || nameFromUrl(item.urls[0])), urls: item.urls.slice(0, MAX_URLS_PER_SOURCE) });
+    }
+    if (!entries.length) return null;
+    return { at: Number(entry.at) || 0, entries };
+  } catch (error) {
+    return null;
+  }
+}
+
+function writeCachedIndex(url, entries) {
+  try {
+    host.storage.set(INDEX_CACHE_PREFIX + url, { at: Date.now(), entries });
+  } catch (error) {
+    // storage 不可用或已满时不影响播放
+  }
+}
+
+// 按直链顺序读取音源脚本：新鲜缓存 → 逐个下载（含镜像）→ 过期缓存兜底。
+async function loadScriptFrom(urls, ms) {
+  for (const url of urls) {
+    const cached = readCachedScript(url);
+    if (cached && Date.now() - cached.at <= SCRIPT_REFRESH_AFTER_MS) return { text: cached.text, cached: true, at: cached.at };
+  }
+  try {
+    const text = await fetchEntryScript(urls, ms || SCRIPT_LOAD_MS);
+    writeCachedScript(urls[0], text);
+    return { text, cached: false };
+  } catch (error) {
+    for (const url of urls) {
+      const cached = readCachedScript(url);
+      if (cached) return { text: cached.text, cached: true, at: cached.at };
+    }
+    throw error;
+  }
+}
+
+async function loadScriptFresh(urls, ms) {
+  const text = await fetchEntryScript(urls, ms);
+  writeCachedScript(urls[0], text);
+  return text;
+}
+
+function entryCandidates(urls) {
+  const out = [];
+  for (const url of urls) {
+    for (const candidate of fetchCandidates(url)) {
+      if (out.indexOf(candidate) < 0) out.push(candidate);
+    }
+  }
+  return out;
+}
+
+async function fetchEntryScript(urls, ms) {
+  const candidates = entryCandidates(urls);
+  const deadline = Date.now() + Math.max(1000, ms);
+  let lastError = null;
+  for (let index = 0; index < candidates.length; index++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 800) break;
+    const hasFallback = index + 1 < candidates.length;
+    const budget = hasFallback ? Math.min(remaining, Math.max(1500, Math.min(6000, Math.floor(remaining * 0.6)))) : remaining;
+    try {
+      return await withTimeout(fetchScript(candidates[index]), budget, '音源脚本下载超时');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('音源脚本下载超时');
+}
+
+async function attemptSource(entry, scriptPromise, musicInfo, wanted, budget) {
+  const deadline = Date.now() + budget;
+  const loaded = await scriptPromise;
+  try {
+    return await resolveWithText(loaded.text, musicInfo, wanted, deadline - Date.now());
+  } catch (error) {
+    if (!loaded.cached || error.unplayable) throw error;
+    if (Date.now() - (loaded.at || 0) < SCRIPT_RETRY_REFRESH_AFTER_MS) throw error;
+    const remaining = deadline - Date.now();
+    if (remaining < 2500) throw error;
+    console.log(`[luoxue] 缓存的音源脚本解析失败，改为重新下载：${shortError(error)}`);
+    const text = await loadScriptFresh(entry.urls, Math.min(SCRIPT_LOAD_MS, remaining - 500));
+    return resolveWithText(text, musicInfo, wanted, deadline - Date.now());
+  }
+}
+
+async function resolveWithText(text, musicInfo, wanted, timeoutMs) {
+  if (timeoutMs < 800) throw new Error('音源解析超时');
+  const deadline = Date.now() + timeoutMs;
+  const lx = runLx(text);
+  let url = '';
+  try {
+    url = await withTimeout(lx.resolve(LX_SOURCE, musicInfo, wanted), timeoutMs, '音源解析超时');
+  } finally {
+    try {
+      lx.close();
+    } catch (error) {
+      // ignore
+    }
+  }
+  if (!url) throw new Error('音源没有返回播放地址');
+  const finalUrl = secure(url);
+  const remaining = deadline - Date.now();
+  if (remaining >= PROBE_MIN_BUDGET_MS) {
+    try {
+      await probePlayable(finalUrl, Math.min(PROBE_TIMEOUT_MS, remaining));
+    } catch (error) {
+      error.unplayable = true;
+      throw error;
+    }
+  }
+  return finalUrl;
+}
+
+// 探测播放地址是否真的能取到数据。416 表示 Range 越界但文件存在，也算可用。
+async function probePlayable(url, ms) {
+  let timer = null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  try {
+    const request = fetch(url, {
+      headers: { Range: 'bytes=0-1', 'User-Agent': UA, Referer: REFERER, Accept: '*/*' },
+      redirect: 'follow',
+      signal: controller ? controller.signal : undefined,
+    });
+    const timeout = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (controller) {
+          try {
+            controller.abort();
+          } catch (error) {
+            // ignore
+          }
+        }
+        reject(new Error('探测超时'));
+      }, Math.max(1000, ms));
+    });
+    const response = await Promise.race([request, timeout]);
+    if (!response) throw new Error('探测失败');
+    try {
+      if (response.body && typeof response.body.cancel === 'function') await response.body.cancel();
+    } catch (error) {
+      // ignore
+    }
+    const status = response.status;
+    if (status === 200 || status === 206 || status === 416) return;
+    throw new Error(`返回 ${status}`);
+  } catch (error) {
+    const aborted = error && (error.name === 'AbortError' || /探测超时/.test(String((error && error.message) || '')));
+    throw new Error(`播放地址不可用（${aborted ? '探测超时' : shortError(error)}）`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function fetchScript(url) {
+  const response = await fetch(url, {
+    headers: { Accept: 'text/javascript, application/javascript, */*', 'User-Agent': UA },
+  });
+  if (!response.ok) throw new Error(`下载音源脚本失败（${response.status}）`);
+  const text = await response.text();
+  if (!text.trim()) throw new Error('音源脚本是空的');
+  if (text.length > MAX_SCRIPT_BYTES) throw new Error('音源脚本超过 2 MiB，拒绝执行');
+  return text;
+}
+
+function readCachedScript(url) {
+  try {
+    const entry = host.storage.get(SCRIPT_CACHE_PREFIX + url);
+    if (!entry || typeof entry.text !== 'string' || !entry.text) return null;
+    if (entry.text.length > MAX_SCRIPT_BYTES) return null;
+    return { text: entry.text, at: Number(entry.at) || 0 };
+  } catch (error) {
+    return null;
+  }
+}
+
+function writeCachedScript(url, text) {
+  try {
+    host.storage.set(SCRIPT_CACHE_PREFIX + url, { at: Date.now(), text });
+  } catch (error) {
+    // storage 不可用或已满时不影响播放
+  }
+}
+
+function shortError(error) {
+  const text = error && error.message ? error.message : String(error || '未知错误');
+  return String(text).replace(/\s+/g, ' ').slice(0, 160);
+}
+
+function withTimeout(promise, ms, text) {
+  let timer = null;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(text)), Math.max(1, ms));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function postJSON(url, payload) {
