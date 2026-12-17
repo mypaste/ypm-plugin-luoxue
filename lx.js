@@ -10,7 +10,7 @@ const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
 const REQUEST_TIMEOUT = 20000;
 const INIT_TIMEOUT = 3000;
-const RESOLVE_TIMEOUT = 25000;
+const RESOLVE_TIMEOUT = 30000;
 
 export async function loadLx(url) {
   const response = await fetch(url, {
@@ -84,8 +84,8 @@ export function runLx(text) {
       if (!url || typeof url !== 'string') throw new Error('音源没有返回播放地址');
       return url;
     },
-    async sources() {
-      await Promise.race([ready, sleep(INIT_TIMEOUT)]);
+    async sources(ms) {
+      await Promise.race([ready, sleep(ms || INIT_TIMEOUT)]);
       return declaration ? Object.keys(declaration) : [];
     },
     close() {

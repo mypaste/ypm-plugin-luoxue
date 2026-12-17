@@ -98,8 +98,13 @@ await check('stream asks the configured LX source first', async () => {
   `;
   const realFetch = globalThis.fetch;
   globalThis.fetch = (url, init) => {
-    if (String(url) === 'https://example.com/source.js') {
+    const target = String(url);
+    if (target === 'https://example.com/source.js') {
       return Promise.resolve(new Response(script, { status: 200, headers: { 'content-type': 'text/javascript' } }));
+    }
+    // 插件会先探测播放地址能否取到数据，这里直接给一个 Range 响应。
+    if (target === 'https://isure6.stream.qqmusic.qq.com/lx/0027oMO61wWi55.flac') {
+      return Promise.resolve(new Response('', { status: 206 }));
     }
     return realFetch(url, init);
   };

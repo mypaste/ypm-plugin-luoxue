@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test/run.mjs"
+    "test": "node test/run.mjs && node test/features.mjs",
+    "test:offline": "node test/run.mjs --offline && node test/features.mjs",
+    "test:features": "node test/features.mjs"
   }
 }
